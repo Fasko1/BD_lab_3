@@ -1,0 +1,370 @@
+# BigDataFlink — Лабораторная работа №3
+## Потоковая обработка данных с Apache Flink, Kafka и PostgreSQL
+
+---
+
+## Описание проекта
+
+В рамках лабораторной работы реализован потоковый ETL-пайплайн на **Apache Flink**.
+
+Пайплайн выполняет следующие этапы:
+
+1. Чтение исходных CSV-файлов приложением-producer
+2. Преобразование каждой строки CSV в JSON
+3. Отправка JSON-сообщений в Kafka topic
+4. Чтение сообщений из Kafka во Flink в режиме streaming
+5. Трансформация данных в модель **«звезда»**
+6. Запись результата в PostgreSQL
+
+---
+
+## Главное требование лабораторной
+
+Основная идея лабораторной работы — показать **streaming processing** с помощью **Flink**, где данные поступают через **Kafka**, а результат сохраняется в **PostgreSQL**.
+
+В данной работе это требование выполнено следующим образом:
+
+- отдельный **producer** читает `MOCK_DATA*.csv`
+- каждая строка преобразуется в **JSON**
+- JSON отправляется в Kafka topic `mock_data_topic`
+- **Flink job** читает Kafka topic как поток данных
+- Flink преобразует события в таблицы модели **звезда**
+- результат сохраняется в PostgreSQL
+
+---
+
+## Важное архитектурное решение
+
+В качестве бизнес-ключа факта используется:
+
+- `source_sale_id`
+
+Таблица фактов устроена так:
+
+```sql
+CREATE TABLE fact_sales (
+    source_sale_id BIGINT PRIMARY KEY,
+    date_key INT REFERENCES dim_dates(date_key),
+    customer_key BIGINT REFERENCES dim_customers(customer_key),
+    seller_key BIGINT REFERENCES dim_sellers(seller_key),
+    product_key BIGINT REFERENCES dim_products(product_key),
+    store_key BIGINT REFERENCES dim_stores(store_key),
+    supplier_key BIGINT REFERENCES dim_suppliers(supplier_key),
+    sale_quantity INT,
+    sale_total_price NUMERIC(14,2)
+);
+```
+
+### Что это означает на практике
+
+Во входных CSV-файлах идентификатор `id` повторяется между файлами.
+
+То есть:
+
+- Kafka получает **10000 сообщений**
+- Flink обрабатывает **10000 событий**
+- но в `fact_sales` сохраняется **1000 уникальных записей**
+- остальные события делают **`ON CONFLICT DO UPDATE`**
+
+Это **не ошибка пайплайна**, а следствие выбранной модели ключа.
+
+### Как это объяснять 
+
+> В качестве бизнес-ключа факта используется `source_sale_id`.  
+> Так как идентификаторы `id` повторяются между несколькими исходными CSV-файлами, итоговая таблица фактов содержит 1000 уникальных записей, а последующие события обновляют существующие строки через `ON CONFLICT DO UPDATE`.
+
+Это технически корректное поведение для текущей модели.
+
+---
+
+## Используемые технологии
+
+- Apache Flink 1.18.1
+- Apache Kafka
+- PostgreSQL 16
+- Python
+- Docker / Docker Compose
+
+---
+
+## Структура проекта
+
+```text
+.
+├── data/                           # 10 CSV-файлов MOCK_DATA
+├── producer/
+│   └── csv_to_kafka.py             # producer: CSV -> Kafka(JSON)
+├── flink_job/
+│   └── stream_to_star.py           # Flink job: Kafka -> PostgreSQL star schema
+├── sql/
+│   ├── init_postgres.sql           # создание таблицы mock_data при необходимости
+│   └── create_star_schema.sql      # создание star schema
+├── Dockerfile.flink                # образ Flink/Python c нужными пакетами и коннекторами
+├── docker-compose.yml
+├── requirements.txt
+└── README.md
+```
+
+---
+
+## Состав контейнеров
+
+Проект запускается через `docker compose`:
+
+- **postgres** — хранение модели «звезда»
+- **zookeeper** — служебный контейнер для Kafka
+- **kafka** — брокер сообщений
+- **kafka-init** — создание Kafka topic
+- **jobmanager** — Flink JobManager
+- **taskmanager** — Flink TaskManager
+- **producer** — отправка JSON-сообщений из CSV в Kafka
+
+---
+
+## Kafka и Flink connectors
+
+Для корректной работы Flink с Kafka и PostgreSQL в контейнер добавлены:
+
+- Python-пакеты:
+  - `apache-flink==1.18.1`
+  - `kafka-python`
+  - `psycopg2-binary`
+
+- JAR-файлы:
+  - `flink-sql-connector-kafka-3.2.0-1.18.jar`
+  - `postgresql-42.7.3.jar`
+
+Также в контейнере создан симлинк:
+
+```dockerfile
+RUN ln -s /usr/bin/python3 /usr/bin/python
+```
+
+Это нужно для запуска PyFlink job через `flink run -py ...`.
+
+---
+
+## Исходные данные
+
+Используются файлы:
+
+- `MOCK_DATA.csv`
+- `MOCK_DATA (1).csv`
+- ...
+- `MOCK_DATA (9).csv`
+
+### Требования к данным:
+- 10 файлов
+- по 1000 строк
+- всего 10000 исходных событий
+
+---
+
+## Модель данных (PostgreSQL)
+
+### Таблица фактов:
+- `fact_sales`
+
+### Таблицы измерений:
+- `dim_customers`
+- `dim_sellers`
+- `dim_products`
+- `dim_stores`
+- `dim_suppliers`
+- `dim_dates`
+
+---
+
+## Логика ключей
+
+### Измерения
+
+- `customer_key = sale_customer_id`
+- `seller_key = sale_seller_id`
+- `product_key = sale_product_id`
+- `date_key = YYYYMMDD`
+- `store_key` вычисляется как стабильный hash по полям магазина
+- `supplier_key` вычисляется как стабильный hash по полям поставщика
+
+### Факт
+
+- `source_sale_id = id` из входного JSON
+- используется как `PRIMARY KEY`
+
+---
+
+## Особенности данных
+
+Из-за структуры исходных mock-данных:
+
+- `id` повторяется между файлами
+- некоторые бизнес-объекты тоже могут повторяться
+- итоговые количества строк в измерениях и факте могут быть меньше 10000
+
+Пример реального результата для текущей версии проекта:
+
+- `fact_sales = 1000`
+- `dim_products = 1000`
+
+Это означает, что работает **upsert-логика**, а не простое накопление дублей.
+
+---
+
+## Подготовка к запуску
+
+Перед запуском нужно убедиться, что:
+
+- CSV-файлы лежат в папке `data/`
+- присутствуют:
+  - `docker-compose.yml`
+  - `Dockerfile.flink`
+  - `producer/csv_to_kafka.py`
+  - `flink_job/stream_to_star.py`
+  - `sql/create_star_schema.sql`
+
+---
+
+## Полный порядок запуска
+
+### 1. Остановить старые контейнеры
+
+```bash
+docker compose down
+```
+
+Если нужен полный сброс данных PostgreSQL:
+
+```bash
+docker compose down -v
+```
+
+---
+
+### 2. Поднять контейнеры
+
+```bash
+docker compose up -d --build
+```
+
+---
+
+### 3. При необходимости очистить таблицы звезды
+
+```bash
+docker exec -it bd3_postgres psql -U postgres -d bigdata_lab3 -c "TRUNCATE fact_sales, dim_customers, dim_sellers, dim_products, dim_stores, dim_suppliers, dim_dates RESTART IDENTITY CASCADE;"
+```
+
+---
+
+### 4. Запустить Flink job
+
+```bash
+docker exec -it bd3_flink_jobmanager flink run -d -py /opt/project/flink_job/stream_to_star.py
+```
+
+Проверить, что job запущена:
+
+```bash
+docker exec -it bd3_flink_jobmanager flink list
+```
+
+---
+
+### 5. Отправить данные из CSV в Kafka
+
+```bash
+docker compose run --rm producer
+```
+
+Producer:
+- читает все `MOCK_DATA*.csv`
+- превращает каждую строку в JSON
+- отправляет сообщения в `mock_data_topic`
+
+---
+
+## Проверка результата
+
+### Проверка таблиц PostgreSQL
+
+```bash
+docker exec -it bd3_postgres psql -U postgres -d bigdata_lab3 -c "SELECT COUNT(*) FROM fact_sales;"
+docker exec -it bd3_postgres psql -U postgres -d bigdata_lab3 -c "SELECT COUNT(*) FROM dim_customers;"
+docker exec -it bd3_postgres psql -U postgres -d bigdata_lab3 -c "SELECT COUNT(*) FROM dim_sellers;"
+docker exec -it bd3_postgres psql -U postgres -d bigdata_lab3 -c "SELECT COUNT(*) FROM dim_products;"
+docker exec -it bd3_postgres psql -U postgres -d bigdata_lab3 -c "SELECT COUNT(*) FROM dim_stores;"
+docker exec -it bd3_postgres psql -U postgres -d bigdata_lab3 -c "SELECT COUNT(*) FROM dim_suppliers;"
+docker exec -it bd3_postgres psql -U postgres -d bigdata_lab3 -c "SELECT COUNT(*) FROM dim_dates;"
+```
+
+### Просмотр нескольких строк факта
+
+```bash
+docker exec -it bd3_postgres psql -U postgres -d bigdata_lab3 -c "SELECT * FROM fact_sales LIMIT 5;"
+```
+
+---
+
+## Как понять, что лабораторная работает
+
+Если после запуска:
+
+- producer отправляет **10000 сообщений**
+- Flink job находится в статусе **RUNNING**
+- в PostgreSQL появляются строки в `fact_sales` и измерениях
+
+значит пайплайн работает корректно.
+
+---
+
+## Что именно считается выполненным
+
+В лабораторной реализовано:
+
+- потоковое чтение данных через Kafka
+- преобразование JSON во Flink
+- построение модели «звезда»
+- запись результата в PostgreSQL
+- Docker-окружение для воспроизводимого запуска
+
+---
+
+## Почему результат не 10000 строк в факте
+
+Это самый важный момент для защиты.
+
+Необходимо прямо проговорить:
+
+- обработано **10000 событий**
+- сохранено **1000 уникальных фактов**
+- потому что ключ факта — `source_sale_id`
+- одинаковые `id` между файлами приводят к **upsert**, а не к созданию новых строк
+
+---
+
+## Возможное улучшение
+
+Если требуется, чтобы в `fact_sales` было именно **10000 строк**, можно:
+
+- изменить ключ факта
+- использовать отдельный `event_id`
+- либо строить его как hash от набора полей события
+
+Но для текущей лабораторной это не обязательно, потому что текущая реализация уже корректно демонстрирует streaming ETL и upsert-логику.
+
+---
+
+## Итог
+
+Реализован потоковый ETL-пайплайн:
+
+- **CSV -> Kafka(JSON) -> Flink -> PostgreSQL**
+- данные преобразуются в модель **«звезда»**
+- запись в PostgreSQL выполняется в режиме streaming
+- проект полностью запускается в Docker
+
+---
+
+## Примечание
+
+При подготовке README для этой лабораторной была использована структура README из лабораторной №2 как шаблон оформления и порядка описания проекта.

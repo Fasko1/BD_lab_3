@@ -1,0 +1,130 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: bd3_postgres
+    environment:
+      POSTGRES_DB: bigdata_lab3
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5434:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/init_postgres.sql:/docker-entrypoint-initdb.d/01_init_postgres.sql:ro
+      - ./sql/create_star_schema.sql:/docker-entrypoint-initdb.d/02_create_star_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d bigdata_lab3"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: bd3_zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: bd3_kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: bd3_kafka_init
+    depends_on:
+      - kafka
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      "
+      cub kafka-ready -b kafka:29092 1 60 &&
+      kafka-topics --create --if-not-exists --topic mock_data_topic --bootstrap-server kafka:29092 --partitions 1 --replication-factor 1
+      "
+
+  jobmanager:
+    build:
+      context: .
+      dockerfile: Dockerfile.flink
+    container_name: bd3_flink_jobmanager
+    command: jobmanager
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      JOB_MANAGER_RPC_ADDRESS: jobmanager
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC: mock_data_topic
+      KAFKA_GROUP_ID: flink-star-group-v2
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: bigdata_lab3
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      PYTHONPATH: /opt/project
+    ports:
+      - "8081:8081"
+    volumes:
+      - ./:/opt/project
+    working_dir: /opt/project
+
+  taskmanager:
+    build:
+      context: .
+      dockerfile: Dockerfile.flink
+    container_name: bd3_flink_taskmanager
+    command: taskmanager
+    depends_on:
+      - jobmanager
+    environment:
+      JOB_MANAGER_RPC_ADDRESS: jobmanager
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC: mock_data_topic
+      KAFKA_GROUP_ID: flink-star-group-v2
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: bigdata_lab3
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      PYTHONPATH: /opt/project
+    volumes:
+      - ./:/opt/project
+    working_dir: /opt/project
+
+  producer:
+    build:
+      context: .
+      dockerfile: Dockerfile.flink
+    container_name: bd3_producer
+    depends_on:
+      - kafka
+      - kafka-init
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC: mock_data_topic
+      DATA_DIR: /opt/project/data
+      SEND_DELAY_SECONDS: 0.01
+    volumes:
+      - ./:/opt/project
+    working_dir: /opt/project
+    command: ["python3", "/opt/project/producer/csv_to_kafka.py"]
+
+volumes:
+  postgres_data:
